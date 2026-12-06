@@ -197,7 +197,7 @@ CONTEXT AWARENESS:
         console.log('🤖 Sending to Groq AI with', conversationHistory.length, 'previous messages');
 
         const completion = await groqClient.chat.completions.create({
-            model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+            model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
             messages: messages,
             max_tokens: parseInt(process.env.GROQ_MAX_TOKENS) || 2000,
             temperature: temperature // Use persona-specific temperature
@@ -224,7 +224,7 @@ const generateChatTitle = async (userMessage) => {
     try {
         if (groqClient) {
             const completion = await groqClient.chat.completions.create({
-                model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+                model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
                 messages: [
                     {
                         role: 'system',
