@@ -60,3 +60,9 @@ The mounted frontend uses Firestore for private chat history. The legacy MongoDB
 ## Deployment
 
 Deploy `backend` to the existing Render service first with `GROQ_MODEL=openai/gpt-oss-120b` and server-side Firebase Admin and Groq credentials. Then build `frontend` on Vercel with production `VITE_API_URL=https://echo-5j16.onrender.com` and verify the production alias points to the successful deployment. The [deployment guide](VERCEL_DEPLOYMENT.md) includes each environment setting, the CORS readiness check, and the post-deploy smoke test.
+
+### Vercel build failure on `71a6a9bc`
+
+The Vercel build used `npm install` over 29,679 files checked into `frontend/node_modules`. The tracked Tailwind CSS 3.4.19 package had `lib/util/dataTypes.js`, which requires `./math-operators`, and was missing `lib/util/math-operators.js`. I reproduced that exact PostCSS error from a checkout of the deployed commit. The Tailwind tarball verified against `package-lock.json` contains the missing file. Replacing Tailwind in the reproduction advanced the build to another missing package, React Router DOM, which is declared in the same lockfile.
+
+The follow-up removes the generated dependency tree from Git and sets Vercel's `installCommand` to `npm ci --include=dev`. An actual clean build remains the release check. The sandbox could load and validate the lockfile from the frontend directory, and the first uncached dependency blocked the offline install. [npm clean installs](https://docs.npmjs.com/cli/commands/npm-ci/) · [Vercel install configuration](https://vercel.com/docs/project-configuration/vercel-json#installcommand)

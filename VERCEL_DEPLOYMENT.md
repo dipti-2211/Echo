@@ -32,7 +32,7 @@ Expect HTTP 200, `success: true`, `service: "echo"`, the matching `Access-Contro
 
 ## 2. Build and promote the frontend on Vercel
 
-1. Open the Vercel project for `echo-ai-chat-bot.vercel.app`. Verify that it tracks the correct production branch and uses the Vite preset and the `frontend` root directory. Install with `npm ci` and build with `npm run build`. Vite's output directory is `dist`.
+1. Open the Vercel project for `echo-ai-chat-bot.vercel.app`. Verify that it tracks the correct production branch and uses the Vite preset and the `frontend` root directory. `frontend/vercel.json` sets `npm ci --include=dev` so Vercel installs the Vite and Tailwind build tools from the lockfile. Build with `npm run build`. Vite's output directory is `dist`. [Vercel install command](https://vercel.com/docs/project-configuration/vercel-json#installcommand)
 2. Set `VITE_API_URL` to `https://echo-5j16.onrender.com` in the Production environment. Apply the same value to Preview if that environment should use this backend. Verify the existing `VITE_FIREBASE_*` values against the Firebase project that Render authenticates.
 3. Build the patched commit. Check the Vercel build log if it fails. Once the deployment is ready, confirm the production alias serves that commit. Vercel applies environment changes when it builds a new deployment. [Vercel environment variables](https://vercel.com/docs/environment-variables/managing-environment-variables)
 
