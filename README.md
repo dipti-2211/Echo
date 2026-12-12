@@ -25,7 +25,7 @@ An intelligent AI chatbot built with React, Firebase, and Groq AI, featuring con
 **Backend:**
 
 - Node.js + Express
-- Groq AI API (LLaMA 3.3)
+- Groq AI API (GPT-OSS 120B)
 - Firebase Admin SDK
 - Rate limiting & Security headers
 
@@ -86,7 +86,7 @@ Echo/
 
 ### Prerequisites
 
-- Node.js 18+ and npm
+- Node.js 20+ and npm
 - Firebase account
 - Groq API key
 

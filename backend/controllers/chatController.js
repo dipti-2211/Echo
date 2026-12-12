@@ -1,28 +1,13 @@
-import OpenAI from 'openai';
 import mongoose from 'mongoose';
 import Conversation from '../models/Conversation.js';
 import User from '../models/User.js';
+import { completeChat, groqConfigured } from '../services/groqClient.js';
+import { GroqError } from '../services/groq.js';
+import { logTiming } from '../utils/timing.js';
 
 // In-memory storage for conversations when MongoDB is not available
 const inMemoryConversations = new Map();
 let conversationIdCounter = 1;
-
-// Initialize AI client (supports both OpenAI and Groq)
-let openai = null;
-console.log('Initializing AI client, API key present:', !!process.env.OPENAI_API_KEY);
-if (process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY !== 'your_openai_api_key_here') {
-    // Check if it's a Groq API key (starts with 'gsk_')
-    const isGroqKey = process.env.OPENAI_API_KEY.startsWith('gsk_');
-
-    openai = new OpenAI({
-        apiKey: process.env.OPENAI_API_KEY,
-        baseURL: isGroqKey ? 'https://api.groq.com/openai/v1' : undefined,
-    });
-
-    console.log(`AI client initialized with ${isGroqKey ? 'Groq' : 'OpenAI'} API`);
-} else {
-    console.log('AI client not initialized - API key missing or placeholder');
-}
 
 /**
  * @desc    Get conversation history for a user
@@ -299,22 +284,13 @@ export const sendMessage = async (req, res) => {
         // Call AI API or use mock response
         let aiResponse;
 
-        if (!openai) {
+        if (!groqConfigured && process.env.NODE_ENV !== 'production') {
             // Mock response when AI is not configured
             aiResponse = 'AI service not configured. Please add your API key to the .env file.';
             console.log('Using mock AI response - API key not configured');
         } else {
             try {
-                // Enable GPT-5.1-Codex-Max (Preview) for all clients
-                const isGroqKey = process.env.OPENAI_API_KEY.startsWith('gsk_');
-                const defaultModel = isGroqKey ? 'llama-3.3-70b-versatile' : 'gpt-5.1-codex-max';
-                const model = process.env.OPENAI_MODEL || defaultModel;
-
-                console.log('🤖 Sending to AI with', messages.length, 'messages in history (Model: ' + model + ')');
-                console.log('📝 Messages:', JSON.stringify(messages, null, 2));
-
-                const completion = await openai.chat.completions.create({
-                    model: model,
+                const completion = await completeChat({
                     messages: [
                         {
                             role: 'system',
@@ -332,23 +308,21 @@ CRITICAL: Always check the conversation history before responding. If a user ask
                         },
                         ...messages,
                     ],
-                    max_tokens: parseInt(process.env.OPENAI_MAX_TOKENS) || 1000,
-                    temperature: parseFloat(process.env.OPENAI_TEMPERATURE) || 0.7,
+                    temperature: 0.7,
                 });
 
-                aiResponse = completion.choices[0].message.content;
-            } catch (openaiError) {
-                console.error('OpenAI API error:', openaiError);
+                aiResponse = completion.content;
+            } catch (error) {
+                logTiming('groq.legacy_error', { status: error.status, code: error.code });
 
                 // Save user message even if OpenAI fails (only for MongoDB)
                 if (isMongoConnected) {
                     await conversation.save();
                 }
 
-                return res.status(500).json({
+                return res.status(error instanceof GroqError ? error.status : 500).json({
                     success: false,
-                    message: 'Error generating AI response',
-                    error: process.env.NODE_ENV === 'development' ? openaiError.message : undefined,
+                    message: error instanceof GroqError ? error.message : 'Error generating AI response',
                     conversationId: conversation._id,
                 });
             }
@@ -367,11 +341,6 @@ CRITICAL: Always check the conversation history before responding. If a user ask
             conversation.lastActivity = new Date();
         }
 
-        console.log('🔍 About to return response');
-        console.log('🔍 Conversation object:', conversation);
-        console.log('🔍 Conversation._id:', conversation?._id);
-        console.log('🔍 Conversation ID type:', typeof conversation?._id);
-
         const responseData = {
             success: true,
             message: 'Message sent successfully',
@@ -383,8 +352,6 @@ CRITICAL: Always check the conversation history before responding. If a user ask
                 messageCount: conversation.messages.length,
             },
         };
-
-        console.log('🔍 Response data:', JSON.stringify(responseData, null, 2));
 
         res.status(200).json(responseData);
     } catch (error) {

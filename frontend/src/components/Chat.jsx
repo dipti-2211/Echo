@@ -1,445 +1,208 @@
-import React, { useState, useRef, useEffect, useCallback } from "react";
-import { signOut } from "firebase/auth";
-import { auth, db } from "../firebaseConfig";
-import {
-  collection,
-  addDoc,
-  updateDoc,
-  doc,
-  getDoc,
-  setDoc,
-} from "firebase/firestore";
-import axios from "axios";
+import React, { useState, useRef, useEffect } from "react";
+import { db } from "../firebaseConfig";
+import { arrayUnion, collection, doc, getDoc, serverTimestamp, setDoc, updateDoc } from "firebase/firestore";
 import { Send, Bot, Edit3, Menu, PanelLeftOpen } from "lucide-react";
 import TextareaAutosize from "react-textarea-autosize";
 import TypewriterText from "./TypewriterText";
 import ThinkingIndicator from "./ThinkingIndicator";
 import PersonaSelector, { PERSONAS } from "./PersonaSelector";
 import ShareButton from "./ShareButton";
-import logger from "../utils/logger";
+import { chatErrorMessage, echoApi, logClientTiming } from "../utils/echoApi";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5001";
-const MAX_INPUT_LENGTH = 10000; // Maximum characters allowed
+const MAX_INPUT_LENGTH = 10000;
+const encoder = new TextEncoder();
 
-export default function Chat({
-  user,
-  activeChatId,
-  setActiveChatId,
-  onNewChat,
-  isSidebarOpen,
-  toggleSidebar,
-}) {
+function conversationHistory(messages) {
+  const history = [];
+  let bytes = 0;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const { role, content, isError } = messages[index];
+    if (isError || !["user", "assistant"].includes(role) || typeof content !== "string") continue;
+    bytes += encoder.encode(content).byteLength;
+    if (bytes > 100_000) {
+      if (history.at(-1)?.role === "assistant") history.pop();
+      break;
+    }
+    history.push({ role, content });
+  }
+  return history.reverse();
+}
+
+export default function Chat({ user, activeChatId, setActiveChatId, isSidebarOpen, toggleSidebar }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [currentChatId, setCurrentChatId] = useState(activeChatId);
+  const [pending, setPending] = useState(null);
+  const [historyLoading, setHistoryLoading] = useState(Boolean(activeChatId));
+  const [historyError, setHistoryError] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [saveFailureId, setSaveFailureId] = useState(null);
   const [selectedPersona, setSelectedPersona] = useState("default");
   const [showPersonaDropdown, setShowPersonaDropdown] = useState(false);
-  const [backendConversationId, setBackendConversationId] = useState(null); // Track backend conversation ID
   const messagesEndRef = useRef(null);
   const inputRef = useRef(null);
-  const abortControllerRef = useRef(null);
+  const activeRequest = useRef(null);
+  const saveQueue = useRef([]);
+  const saving = useRef(false);
+  const newChatFields = useRef(null);
   const personaTriggerRef = useRef(null);
-  const chatIdRef = useRef(activeChatId); // Track chatId with ref to avoid stale closures
-  const backendConversationIdRef = useRef(null); // Track backend conversation ID with ref
-
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  };
-
-  // Define loadChat BEFORE the useEffect that uses it
-  const loadChat = useCallback(async (chatId) => {
-    try {
-      const chatDoc = await getDoc(doc(db, "chats", chatId));
-      if (chatDoc.exists()) {
-        const chatData = chatDoc.data();
-        setMessages(chatData.messages || []);
-        setCurrentChatId(chatId);
-        chatIdRef.current = chatId; // SYNC ref with state
-      }
-    } catch (error) {
-      logger.error("Error loading chat:", error);
-    }
-  }, []);
+  // App remounts this view on navigation. A newly saved chat adopts its ID in place.
+  const initialChatId = useRef(activeChatId);
+  const chatIdRef = useRef(activeChatId);
+  const loading = pending?.status === "sending";
+  let displayMessages = pending ? [...messages, pending.userMessage] : messages;
+  const pendingErrorId = pending?.error && `${pending.userMessage.id}-error`;
+  if (pendingErrorId) {
+    displayMessages = [...displayMessages, {
+      id: pendingErrorId,
+      role: "assistant",
+      content: pending.error,
+      timestamp: pending.userMessage.timestamp,
+      isError: true,
+    }];
+  }
+  const retryClass = "text-xs text-teal-400 hover:text-teal-300 disabled:opacity-50";
 
   useEffect(() => {
-    scrollToBottom();
-  }, [messages]);
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, pending]);
 
   useEffect(() => {
     inputRef.current?.focus();
-  }, []);
-
-  // Load chat when activeChatId changes
-  useEffect(() => {
-    if (activeChatId && activeChatId !== currentChatId) {
-      loadChat(activeChatId);
-      chatIdRef.current = activeChatId; // Update ref
-      // Reset backend conversation ID when switching chats
-      setBackendConversationId(null);
-      backendConversationIdRef.current = null;
-    } else if (!activeChatId && activeChatId !== currentChatId) {
-      // New chat - reset everything
-      setMessages([]);
-      setCurrentChatId(null);
-      chatIdRef.current = null; // Reset ref
-      setInput("");
-      // Reset backend conversation ID
-      setBackendConversationId(null);
-      backendConversationIdRef.current = null;
-      // Auto-focus input for immediate typing
-      setTimeout(() => {
-        inputRef.current?.focus();
-      }, 100);
-    }
-  }, [activeChatId, currentChatId, loadChat]);
-
-  // Cleanup: abort any ongoing requests when component unmounts
-  useEffect(() => {
     return () => {
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-      }
+      activeRequest.current?.abort();
+      activeRequest.current = null;
     };
   }, []);
 
-  // Helper function to save messages to existing chat
-  const saveMessagesToChat = useCallback(
-    async (chatId, userMessage, aiMessage) => {
-      try {
-        // Fetch current messages to avoid stale state
-        const chatDoc = await getDoc(doc(db, "chats", chatId));
-        const currentMessages = chatDoc.exists()
-          ? chatDoc.data().messages || []
-          : [];
+  useEffect(() => {
+    const chatId = initialChatId.current;
+    if (!chatId) return;
+    let current = true;
+    getDoc(doc(db, "chats", chatId)).then((snapshot) => {
+      if (!snapshot.exists()) throw new Error("chat-not-found");
+      const savedMessages = snapshot.data().messages;
+      if (current) setMessages(Array.isArray(savedMessages) ? savedMessages : []);
+    }).catch(() => {
+      if (current) setHistoryError(true);
+    }).finally(() => {
+      if (current) setHistoryLoading(false);
+    });
+    return () => { current = false; };
+  }, [loadAttempt]);
 
-        // Append new messages
-        const updatedMessages = [...currentMessages, userMessage, aiMessage];
+  function retryHistory() {
+    setHistoryLoading(true);
+    setHistoryError(false);
+    setLoadAttempt((attempt) => attempt + 1);
+  }
 
-        await updateDoc(doc(db, "chats", chatId), {
-          messages: updatedMessages,
-          updatedAt: new Date(),
-        });
-
-        logger.log(`💾 Saved messages to chat: ${chatId}`);
-      } catch (error) {
-        logger.error("❌ Error saving messages:", error);
-      }
-    },
-    []
-  );
-
-  const saveOrUpdateChat = async (
-    userMessage,
-    aiMessage,
-    isNewChat = false
-  ) => {
+  async function saveExchanges() {
+    if (saving.current || !saveQueue.current.length) return;
+    saving.current = true;
+    setSaveFailureId(null);
+    let startedAt;
     try {
-      const newMessages = [...messages, userMessage, aiMessage];
-
-      if (currentChatId) {
-        // Update existing chat
-        await updateDoc(doc(db, "chats", currentChatId), {
-          messages: newMessages,
-          updatedAt: new Date(),
-        });
-      } else {
-        // Create new chat with temporary title
-        const tempTitle = "New Chat";
-        const chatRef = await addDoc(collection(db, "chats"), {
-          userId: user.uid,
-          title: tempTitle,
-          messages: newMessages,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-        setCurrentChatId(chatRef.id);
-
-        // Auto-rename after first exchange (only for new chats)
-        if (isNewChat) {
-          logger.log(`🚀 Triggering auto-rename for first exchange`);
-          generateAndUpdateTitle(chatRef.id, userMessage.content);
+      while (saveQueue.current.length) {
+        startedAt = performance.now();
+        const batch = saveQueue.current.slice();
+        const update = {
+          messages: arrayUnion(...batch.flatMap(({ userMessage, assistantMessage }) => [userMessage, assistantMessage])),
+          updatedAt: serverTimestamp(),
+        };
+        const { chatRef } = batch[0];
+        if (newChatFields.current) {
+          await setDoc(chatRef, { ...newChatFields.current, ...update }, { merge: true });
+          newChatFields.current = null;
+        } else {
+          await updateDoc(chatRef, update);
         }
+        saveQueue.current.splice(0, batch.length);
+        logClientTiming("firestore_save", startedAt, { outcome: "ok", exchanges: batch.length });
       }
     } catch (error) {
-      logger.error("Error saving chat:", error);
+      setSaveFailureId(saveQueue.current[0]?.assistantMessage.id ?? null);
+      logClientTiming("firestore_save", startedAt, { outcome: error.code || "error" });
+    } finally {
+      saving.current = false;
     }
-  };
+  }
 
-  // Auto-rename function - runs in background
-  const generateAndUpdateTitle = useCallback(
-    async (chatId, firstMessage) => {
-      try {
-        logger.log(`🏷️ Generating title for chat ${chatId}...`);
-        const idToken = await user.getIdToken();
+  async function sendTurn(turn) {
+    if (activeRequest.current || historyLoading || historyError) return;
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    setPending({ ...turn, status: "sending", error: null });
+    const { userMessage, persona } = turn;
 
-        const response = await axios.post(
-          `${API_URL}/api/generate-title`,
-          { message: firstMessage },
-          {
-            headers: {
-              Authorization: `Bearer ${idToken}`,
-              "Content-Type": "application/json",
-            },
-          }
-        );
+    try {
+      const reply = await echoApi.sendChat(user, {
+        turnId: userMessage.id,
+        message: userMessage.content,
+        conversationHistory: conversationHistory(messages),
+        systemInstruction: PERSONAS[persona].prompt,
+        temperature: PERSONAS[persona].temperature,
+      }, controller.signal);
+      if (activeRequest.current !== controller) return;
 
-        logger.log("📡 Title generation response:", response.data);
-
-        if (response.data.success) {
-          const newTitle = response.data.title;
-
-          // Update Firestore with new title
-          await updateDoc(doc(db, "chats", chatId), {
-            title: newTitle,
-            updatedAt: new Date(),
-          });
-
-          logger.log(`✅ Chat renamed to: "${newTitle}"`);
-        }
-      } catch (error) {
-        logger.error("❌ Error generating title:", error);
-        logger.error("Error details:", error.response?.data);
-        // Silently fail - not critical to user experience
-      }
-    },
-    [user]
-  );
-
-  const stopGeneration = useCallback(() => {
-    if (abortControllerRef.current) {
-      logger.log("🛑 Stopping generation...");
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
-      setLoading(false);
-      logger.log("✅ Generation stopped");
-    }
-  }, []);
-
-  const handleSend = useCallback(
-    async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-
-      // Guard: prevent multiple simultaneous submissions
-      if (!input.trim() || loading) {
-        logger.log("Blocked: empty input or already loading");
-        return;
-      }
-
-      const messageToSend = input.trim();
-
-      const userMessage = {
-        id: Date.now(),
-        role: "user",
-        content: messageToSend,
+      const assistantMessage = {
+        id: `${userMessage.id}-reply`,
+        role: "assistant",
+        content: reply,
         timestamp: new Date().toISOString(),
       };
-
-      // Store previous messages BEFORE updating
-      const previousMessages = [...messages];
-
-      // Clear input and add user message IMMEDIATELY (optimistic UI)
-      setInput("");
-      setMessages((prev) => [...prev, userMessage]);
-      setLoading(true);
-
-      try {
-        // Use ref for immediate access to current chat ID
-        let chatId = chatIdRef.current;
-        logger.log("📌 Current chatIdRef.current:", chatId);
-
-        if (!chatId) {
-          // Create NEW chat
-          const newChatId = `chat_${Date.now()}_${Math.random()
-            .toString(36)
-            .substr(2, 9)}`;
-          chatId = newChatId;
-
-          // Update BOTH ref and state immediately
-          chatIdRef.current = newChatId;
-          setCurrentChatId(newChatId);
-
-          if (setActiveChatId) {
-            setActiveChatId(newChatId);
-          }
-
-          logger.log("🆕 Created new chat:", newChatId);
-
-          // Save to Firestore (fire and forget)
-          setDoc(doc(db, "chats", newChatId), {
-            userId: user.uid,
-            title:
-              messageToSend.length > 50
-                ? messageToSend.substring(0, 50) + "..."
-                : messageToSend,
-            messages: [],
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          });
-
-          // Generate title in background
-          setTimeout(() => {
-            generateAndUpdateTitle(newChatId, messageToSend).catch(() => {});
-          }, 100);
-        } else {
-          logger.log("💬 Using existing chat:", chatId);
-        }
-
-        logger.log("🔑 Getting Firebase token...");
-        // Get Firebase ID token and send to AI
-        const idToken = await user.getIdToken();
-        logger.log("✅ Token obtained");
-
-        // Create AbortController for this request
-        abortControllerRef.current = new AbortController();
-
-        logger.log("🤖 Calling AI API at:", API_URL);
-        logger.log("🎭 Using persona:", selectedPersona);
-        logger.log(
-          "📜 Sending conversation history:",
-          previousMessages.length,
-          "messages (excluding current user message)"
-        );
-        logger.log(
-          "🔗 Backend conversationId:",
-          backendConversationIdRef.current
-        );
-
-        const response = await axios.post(
-          `${API_URL}/api/chat`,
-          {
-            userId: user.uid, // Include userId for backend
-            message: messageToSend,
-            conversationId: backendConversationIdRef.current, // Include conversationId to continue conversation
-            conversationHistory: previousMessages.map((msg) => ({
-              role: msg.role,
-              content: msg.content,
-            })),
-            systemInstruction: PERSONAS[selectedPersona]?.prompt, // Add persona prompt
-            temperature: PERSONAS[selectedPersona]?.temperature || 0.7, // Add persona-specific temperature
-          },
-          {
-            headers: {
-              Authorization: `Bearer ${idToken}`,
-              "Content-Type": "application/json",
-            },
-            timeout: 90000, // 90 second timeout
-            signal: abortControllerRef.current.signal, // Add abort signal
-          }
-        );
-
-        // Clear abort controller after successful response
-        abortControllerRef.current = null;
-
-        logger.log("✅ AI API responded with status:", response.status);
-        logger.log("📦 Response data:", response.data);
-        logger.log(
-          "🔍 ConversationId in response:",
-          response.data?.conversationId
-        );
-        logger.log("📊 Current messages count:", messages.length);
-
-        if (response.data && response.data.success) {
-          // Capture conversationId from backend response for follow-up messages
-          const receivedConversationId = response.data.conversationId;
-          logger.log("🔎 Received conversationId:", receivedConversationId);
-          logger.log(
-            "🔎 Current backendConversationIdRef:",
-            backendConversationIdRef.current
-          );
-
-          if (receivedConversationId) {
-            if (!backendConversationIdRef.current) {
-              logger.log(
-                "🆕 Setting NEW conversationId from backend:",
-                receivedConversationId
-              );
-            } else {
-              logger.log(
-                "🔄 Updating conversationId from backend:",
-                receivedConversationId
-              );
-            }
-            setBackendConversationId(receivedConversationId);
-            backendConversationIdRef.current = receivedConversationId;
-            logger.log(
-              "✅ conversationId stored, ref is now:",
-              backendConversationIdRef.current
-            );
-          } else {
-            logger.warn("⚠️ No conversationId in response!");
-          }
-
-          const aiMessage = {
-            id: Date.now() + 1,
-            role: "assistant",
-            content: response.data.response,
-            timestamp: new Date().toISOString(),
-          };
-
-          logger.log("💬 Adding AI message to UI...");
-          setMessages((prev) => [...prev, aiMessage]);
-
-          // Save both messages to Firestore - DON'T AWAIT (non-blocking)
-          logger.log("💾 Saving to Firestore (background)...");
-          saveMessagesToChat(chatId, userMessage, aiMessage)
-            .then(() => logger.log("✅ Messages saved!"))
-            .catch((err) => logger.warn("⚠️ Save failed (non-critical):", err));
-
-          logger.log("✅ All done!");
-        } else {
-          logger.error("❌ AI response unsuccessful:", response.data);
-          throw new Error(
-            response.data?.message || "AI returned unsuccessful response"
-          );
-        }
-      } catch (error) {
-        // Check if request was aborted by user
-        if (error.code === "ERR_CANCELED" || error.name === "CanceledError") {
-          logger.log("🛑 Request cancelled by user");
-          // Don't show error message for user-cancelled requests
-          return;
-        }
-
-        logger.error("❌ Error in handleSend:", error);
-        logger.error("Error response data:", error.response?.data);
-
-        const errorMessage = {
-          id: Date.now() + 1,
-          role: "assistant",
-          content: `Error: ${
-            error.response?.data?.message ||
-            error.message ||
-            "Failed to get AI response. Please try again."
-          }`,
-          timestamp: new Date().toISOString(),
-          isError: true,
+      const isNew = !chatIdRef.current;
+      const chatRef = isNew ? doc(collection(db, "chats")) : doc(db, "chats", chatIdRef.current);
+      if (isNew) {
+        const titleText = userMessage.content.replace(/\s+/g, " ");
+        const characters = [...titleText];
+        newChatFields.current = {
+          userId: user.uid,
+          title: characters.length > 50 ? `${characters.slice(0, 47).join("")}...` : titleText,
+          createdAt: new Date(userMessage.timestamp),
         };
-        setMessages((prev) => [...prev, errorMessage]);
-      } finally {
-        logger.log("🏁 Setting loading to false");
-        setLoading(false);
+        chatIdRef.current = chatRef.id;
+        setActiveChatId(chatRef.id);
       }
-    },
-    [
-      input,
-      loading,
-      messages,
-      selectedPersona,
-      user,
-      saveMessagesToChat,
-      generateAndUpdateTitle,
-    ]
-  );
-
-  const handleSignOut = useCallback(async () => {
-    try {
-      await signOut(auth);
+      setMessages((previous) => [...previous, userMessage, assistantMessage]);
+      setPending(null);
+      saveQueue.current.push({ chatRef, userMessage, assistantMessage });
+      void saveExchanges();
     } catch (error) {
-      logger.error("Sign out error:", error);
+      if (activeRequest.current === controller && !controller.signal.aborted) {
+        setPending({ ...turn, status: "failed", error: chatErrorMessage(error) });
+      }
+    } finally {
+      if (activeRequest.current === controller) activeRequest.current = null;
     }
-  }, []);
+  }
+
+  function stopGeneration() {
+    const controller = activeRequest.current;
+    if (!controller) return;
+    activeRequest.current = null;
+    controller.abort();
+    setPending((turn) => turn && { ...turn, status: "stopped", error: null });
+  }
+
+  function handleSend(event) {
+    event.preventDefault();
+    const content = input.trim();
+    if (!content || activeRequest.current || historyLoading || historyError) return;
+    setInput("");
+    if (pending?.userMessage.content === content && pending.persona === selectedPersona) {
+      void sendTurn(pending);
+      return;
+    }
+    void sendTurn({
+      userMessage: {
+        id: crypto.randomUUID(),
+        role: "user",
+        content,
+        timestamp: new Date().toISOString(),
+      },
+      persona: selectedPersona,
+    });
+  }
 
   return (
     <div className="h-[100dvh] flex flex-col overflow-hidden bg-richBlack">
@@ -513,7 +276,15 @@ export default function Chat({
         className="flex-1 overflow-y-auto overflow-x-hidden custom-scroll bg-gradient-to-b from-richBlack to-[#0a0a0a]"
         style={{ overscrollBehavior: "contain" }}
       >
-        {messages.length === 0 ? (
+        {historyError ? (
+          <div role="alert" className="max-w-3xl mx-auto px-4 md:px-6 py-8 text-sm text-gray-400">
+            Echo could not load this conversation. <button type="button" className={retryClass} onClick={retryHistory}>Retry</button>
+          </div>
+        ) : historyLoading ? (
+          <div className="max-w-3xl mx-auto px-4 md:px-6 py-8">
+            <ThinkingIndicator />
+          </div>
+        ) : displayMessages.length === 0 ? (
           <div className="text-center py-8 md:py-20 animate-fade-in px-3 md:px-4">
             {/* Premium Logo */}
             <div className="inline-flex items-center justify-center w-12 h-12 md:w-20 md:h-20 rounded-xl md:rounded-2xl bg-gradient-to-br from-teal-500 to-teal-600 mb-4 md:mb-6 shadow-2xl shadow-teal-500/20 ring-1 ring-white/10">
@@ -548,7 +319,7 @@ export default function Chat({
           </div>
         ) : (
           <div className="flex flex-col py-4">
-            {messages.map((message, index) => (
+            {displayMessages.map((message, index) => (
               <div
                 key={message.id}
                 className={`w-full py-5 md:py-6 ${
@@ -574,7 +345,9 @@ export default function Chat({
                     <p className="text-[11px] uppercase tracking-wider text-gray-500 mb-2 font-medium">
                       {message.role === "assistant" ? "Echo" : "You"}
                     </p>
-                    {message.role === "assistant" ? (
+                    {message.isError ? (
+                      <p role="alert" className="text-gray-300 break-words">{message.content}</p>
+                    ) : message.role === "assistant" ? (
                       <div className="break-words overflow-wrap-anywhere">
                         <TypewriterText
                           content={message.content}
@@ -594,24 +367,28 @@ export default function Chat({
                         {new Date(message.timestamp).toLocaleTimeString()}
                       </p>
 
+                      {(message.id === pendingErrorId ||
+                        (pending?.status === "stopped" && message.id === pending.userMessage.id)) && (
+                        <button type="button" className={retryClass} onClick={() => void sendTurn(pending)}>
+                          Retry message
+                        </button>
+                      )}
+
+                      {message.id === saveFailureId && (
+                        <>
+                          <span role="status" className="text-xs text-gray-400">Could not save this reply to history.</span>
+                          <button type="button" className={retryClass} onClick={() => void saveExchanges()}>
+                            Retry saving
+                          </button>
+                        </>
+                      )}
+
                       {/* Share Button - Only show for AI responses */}
                       {message.role === "assistant" && !message.isError && (
                         <ShareButton
-                          question={(() => {
-                            // Find the user message immediately before this AI response
-                            const msgIndex = messages.findIndex(
-                              (m) => m.id === message.id
-                            );
-                            if (msgIndex > 0) {
-                              const prevMsg = messages[msgIndex - 1];
-                              if (prevMsg.role === "user") {
-                                return prevMsg.content;
-                              }
-                            }
-                            return "User question";
-                          })()}
+                          question={displayMessages[index - 1]?.role === "user" ? displayMessages[index - 1].content : "User question"}
                           answer={message.content}
-                          conversationId={currentChatId}
+                          conversationId={chatIdRef.current}
                         />
                       )}
                     </div>
@@ -707,9 +484,9 @@ export default function Chat({
                 ) : (
                   <button
                     type="submit"
-                    disabled={!input.trim()}
+                    disabled={!input.trim() || historyLoading || historyError}
                     className={`flex-shrink-0 p-2.5 min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl transition-all duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500/50 focus-visible:ring-offset-2 focus-visible:ring-offset-[#2f2f2f] ${
-                      input.trim()
+                      input.trim() && !historyLoading && !historyError
                         ? "bg-white text-black hover:bg-gray-100 shadow-lg shadow-black/20 hover:shadow-xl hover:shadow-black/30 active:scale-95"
                         : "bg-white/10 text-gray-600 cursor-not-allowed"
                     }`}

@@ -27,23 +27,22 @@ Use this checklist before every production deployment. Test each item manually a
   ```
 
 - [ ] **Verify all required env vars are set in production**
-  - Backend: `OPENAI_API_KEY`, `FIREBASE_*`, `FRONTEND_URL`
+  - Backend: `GROQ_API_KEY`, `GROQ_MODEL`, Firebase Admin credentials, `FRONTEND_URL`
   - Frontend: `VITE_API_URL`, `VITE_FIREBASE_*`
 
 ### API Error Handling
 
 - [ ] **Test API timeout behavior**
 
-  1. Temporarily set a very low timeout (e.g., 100ms) in Chat.jsx
-  2. Send a message
-  3. ✓ Verify: Error message appears (not infinite loading)
-  4. ✓ Verify: User can retry or send another message
+  1. Run `npm test` in `frontend` and `backend` to simulate a cold start and a provider timeout.
+  2. In a preview build, verify that a failed reply offers **Retry message**.
+  3. Retry and check that exactly one question and one reply appear in the saved conversation.
 
 - [ ] **Test network failure**
 
   1. Open DevTools → Network → Set to "Offline"
   2. Try to send a message
-  3. ✓ Verify: Graceful error message appears
+  3. ✓ Verify: The chat offers a retry when the connection fails or the startup check reaches its deadline
   4. ✓ Verify: No console errors crash the app
 
 - [ ] **Test invalid/expired auth token**
@@ -51,20 +50,25 @@ Use this checklist before every production deployment. Test each item manually a
   2. Try to send a message
   3. ✓ Verify: User is redirected to login OR shown auth error
 
-### Streaming Response
+- [ ] **Verify both sign-in methods after a deploy**
+  1. Create an Email/Password account you control, sign out, then sign in again.
+  2. Check that rejected credentials show the **New to Echo?** hint and that switching to sign-up clears the old notice.
+  3. Use **Continue with Google** and finish the popup with a Google account you control. Send one chat message after each sign-in to verify Render accepts the Firebase token.
 
-- [ ] **Test streaming auto-scroll**
+### Reply Rendering and Cancellation
+
+- [ ] **Test reply auto-scroll**
 
   1. Send a prompt that generates a long response (e.g., "Write a 500-word essay about AI")
-  2. ✓ Verify: Page auto-scrolls as new tokens arrive
+  2. ✓ Verify: Page auto-scrolls as the reply text is rendered
   3. ✓ Verify: User can manually scroll up without being forced back down
   4. ✓ Verify: Stop button appears and works during generation
 
-- [ ] **Test streaming interruption**
+- [ ] **Test generation interruption**
   1. Start a long response
   2. Click "Stop" button mid-generation
   3. ✓ Verify: Generation stops immediately
-  4. ✓ Verify: Partial response is preserved
+  4. ✓ Verify: The stopped request adds no reply or partial exchange to history
   5. ✓ Verify: Can send new message immediately after
 
 ### Chat Persistence

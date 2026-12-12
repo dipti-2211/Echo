@@ -1,333 +1,53 @@
-# 🚀 Vercel Deployment Guide
+# Deploy Echo
 
-## Prerequisites
+Echo serves the React app at `https://echo-ai-chat-bot.vercel.app` and the Express API at `https://echo-5j16.onrender.com`. Deploy the backend first so the new frontend can confirm readiness and read structured errors.
 
-- [ ] Git repository pushed to GitHub/GitLab/Bitbucket
-- [ ] All `.env` files removed from git (use `.env.example` only)
-- [ ] New API keys generated (old ones revoked)
+## 1. Deploy the API on Render
 
-## Step 1: Convert OG Image to PNG
+Use the existing Echo web service. Set the root directory to `backend`, the build command to `npm ci`, the start command to `npm start`, and the HTTP health check path to `/ping`. Use a supported Node.js LTS release such as Node.js 22. [Render Express deployment](https://render.com/docs/deploy-node-express-app) · [Render health checks](https://render.com/docs/health-checks)
 
-The OG image is currently in SVG format. Convert it to PNG (1200x630px):
+| Render variable | Value |
+| --- | --- |
+| `NODE_ENV` | `production` |
+| `FRONTEND_URL` | `https://echo-ai-chat-bot.vercel.app` |
+| `GROQ_API_KEY` | Groq server credential stored in Render |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` |
+| `GROQ_MAX_TOKENS` | Optional, defaults to `2000` |
+| Firebase Admin credentials | Use the same Firebase project as Vercel, `echo-bots`. Set `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and `FIREBASE_PRIVATE_KEY`, or upload `serviceAccountKey.json` under Render Secret Files and set `FIREBASE_SERVICE_ACCOUNT_PATH=/etc/secrets/serviceAccountKey.json`. |
 
-### Option A: Online Converter
+In the Render Environment screen, select **Edit** and **Add variable**. If the existing `OPENAI_API_KEY` value starts with `gsk_`, reuse that value in `GROQ_API_KEY`. If it starts with `sk-`, create a Groq key and save that in `GROQ_API_KEY`. Keep the Groq and Firebase Admin credentials in Render. When the patched commit is ready, use **Save, rebuild, and deploy** to apply the settings. [Render environment variables and secrets](https://render.com/docs/configure-environment-variables) · [Groq API keys](https://console.groq.com/keys)
 
-1. Go to https://svgtopng.com/
-2. Upload `frontend/public/og-image.svg`
-3. Download as PNG (1200x630)
-4. Save as `frontend/public/og-image.png`
+The existing `OPENAI_API_KEY` setting can supply a Groq key while you migrate. `GROQ_MODEL` controls the model. Inspect the `server.startup` log for `firebase_configured: true` and `groq_configured: true`. These values confirm the clients initialized. A signed-in chat checks the credentials and provider response. [Firebase Admin setup](https://firebase.google.com/docs/admin/setup)
 
-### Option B: Using Command Line (ImageMagick)
-
-```bash
-cd frontend/public
-convert -background none -size 1200x630 og-image.svg og-image.png
-```
-
-### Option C: Using Browser
-
-1. Open `og-image.svg` in Chrome
-2. Right-click → "Inspect"
-3. Take screenshot at 1200x630 resolution
-4. Save as `og-image.png`
-
----
-
-## Step 2: Deploy Frontend to Vercel
-
-### 2.1 Install Vercel CLI (if not installed)
+After Render deploys the commit, check readiness and the production browser origin:
 
 ```bash
-npm install -g vercel
+curl --include --retry 8 --retry-max-time 80 --max-time 65 \
+  --header 'Origin: https://echo-ai-chat-bot.vercel.app' \
+  --header 'Accept: application/json' \
+  https://echo-5j16.onrender.com/ping
 ```
 
-### 2.2 Login to Vercel
+Expect HTTP 200, `success: true`, `service: "echo"`, the matching `Access-Control-Allow-Origin`, and `X-Request-Id` and `Server-Timing` headers.
 
-```bash
-vercel login
-```
+## 2. Build and promote the frontend on Vercel
 
-### 2.3 Navigate to Frontend Directory
+1. Open the Vercel project for `echo-ai-chat-bot.vercel.app`. Verify that it tracks the correct production branch and uses the Vite preset and the `frontend` root directory. Install with `npm ci` and build with `npm run build`. Vite's output directory is `dist`.
+2. Set `VITE_API_URL` to `https://echo-5j16.onrender.com` in the Production environment. Apply the same value to Preview if that environment should use this backend. Verify the existing `VITE_FIREBASE_*` values against the Firebase project that Render authenticates.
+3. Build the patched commit. Check the Vercel build log if it fails. Once the deployment is ready, confirm the production alias serves that commit. Vercel applies environment changes when it builds a new deployment. [Vercel environment variables](https://vercel.com/docs/environment-variables/managing-environment-variables)
 
-```bash
-cd /Users/user/Documents/ai-chatbot/frontend
-```
+When testing from a separate preview origin, configure that exact trusted origin in Render's `FRONTEND_URL`. The production origin is included by the backend. Keep the production `FRONTEND_URL` for canonical share links when you finish preview testing.
 
-### 2.4 Initialize Vercel Project
+## 3. Verify the hosted application
 
-```bash
-vercel
-```
+1. In Firebase Authentication for `echo-bots`, enable **Google** and **Email/Password**. Confirm `echo-ai-chat-bot.vercel.app` is listed under **Authorized domains**. [Google sign-in setup](https://firebase.google.com/docs/auth/web/google-signin) · [Email/Password setup](https://firebase.google.com/docs/auth/web/password-auth)
+2. Open the production site after a normal idle period with DevTools Network open. Check that the login screen renders while `/ping` warms the API. A sleeping Render instance can return a startup response before it returns JSON. [Render cold starts](https://render.com/docs/free#spinning-down-on-idle)
+3. Verify both auth paths with accounts you control. Create an account with **Email/Password**, sign out, and sign back in. Then use **Continue with Google**, select your Google account, and confirm that Echo returns to chat. A Gmail address can be used with either method. Email/Password uses the password created for Echo.
+4. Open a new chat, select **Debugger**, and send a prompt. Confirm that Echo waits for `/ping` before making one authenticated `/api/chat` request. Check the response model and `firebase_auth` and `groq` server timings.
+5. Send a follow-up that depends on the first exchange. Open the conversation from the sidebar after a reload and confirm that both exchanges and the title are present.
+6. Stop a pending reply and confirm that the request cancels and the saved history stays at the last completed exchange. In a preview environment, simulate a failed reply, click **Retry message**, and confirm that the saved history contains a single copy of the exchange.
+7. If a request still fails, record the request path, displayed error, deployment ID, HTTP status, and `X-Request-Id`. Match the ID with the Render logs. The browser logs `firebase_session`, `firebase_auth_error`, `firebase_token`, `backend_startup`, and `chat_request`. Render logs `server.startup`, `firebase_auth`, `groq.attempt`, and `http.request`. Share paths and status codes only when an authentication request contains private input.
 
-Follow prompts:
+## Local checks
 
-- **Set up and deploy?** → `Y`
-- **Which scope?** → Your account
-- **Link to existing project?** → `N`
-- **Project name?** → `echo-ai-chatbot`
-- **Directory?** → `./` (current directory)
-- **Override settings?** → `N`
-
-### 2.5 Set Environment Variables (Frontend)
-
-```bash
-# Set each environment variable
-vercel env add VITE_FIREBASE_API_KEY production
-# Paste: AIzaSyBKO4AKVAOLvua6k4qKxqINxx_6-bW5hxU
-
-vercel env add VITE_FIREBASE_AUTH_DOMAIN production
-# Paste: echo-bots.firebaseapp.com
-
-vercel env add VITE_FIREBASE_PROJECT_ID production
-# Paste: echo-bots
-
-vercel env add VITE_FIREBASE_STORAGE_BUCKET production
-# Paste: echo-bots.firebasestorage.app
-
-vercel env add VITE_FIREBASE_MESSAGING_SENDER_ID production
-# Paste: 1005559637510
-
-vercel env add VITE_FIREBASE_APP_ID production
-# Paste: 1:1005559637510:web:3101f61f24b93c95060587
-
-vercel env add VITE_FIREBASE_MEASUREMENT_ID production
-# Paste: G-2NFWSHNKDP
-
-vercel env add VITE_API_URL production
-# Paste: https://your-backend-url.vercel.app (UPDATE AFTER BACKEND DEPLOY)
-```
-
-### 2.6 Deploy to Production
-
-```bash
-vercel --prod
-```
-
-**Note your frontend URL:** `https://echo-ai-chatbot.vercel.app`
-
----
-
-## Step 3: Deploy Backend to Vercel
-
-### 3.1 Navigate to Backend Directory
-
-```bash
-cd /Users/user/Documents/ai-chatbot/backend
-```
-
-### 3.2 Create `vercel.json` Configuration
-
-```bash
-cat > vercel.json << 'EOF'
-{
-  "version": 2,
-  "builds": [
-    {
-      "src": "server.js",
-      "use": "@vercel/node"
-    }
-  ],
-  "routes": [
-    {
-      "src": "/(.*)",
-      "dest": "server.js"
-    }
-  ],
-  "env": {
-    "NODE_ENV": "production"
-  }
-}
-EOF
-```
-
-### 3.3 Initialize Vercel Project
-
-```bash
-vercel
-```
-
-Follow prompts:
-
-- **Project name?** → `echo-ai-backend`
-
-### 3.4 Set Environment Variables (Backend)
-
-```bash
-# CRITICAL: Use NEW API keys (revoke old ones first!)
-
-vercel env add NODE_ENV production
-# Paste: production
-
-vercel env add PORT production
-# Paste: 5001
-
-vercel env add JWT_SECRET production
-# Generate new: openssl rand -base64 64
-# Paste generated secret
-
-vercel env add CORS_ORIGIN production
-# Paste: https://echo-ai-chatbot.vercel.app (your frontend URL)
-
-vercel env add OPENAI_API_KEY production
-# Paste: YOUR_NEW_GROQ_API_KEY (get from https://console.groq.com)
-
-vercel env add OPENAI_MODEL production
-# Paste: llama-3.3-70b-versatile
-
-vercel env add OPENAI_MAX_TOKENS production
-# Paste: 2000
-
-vercel env add OPENAI_TEMPERATURE production
-# Paste: 0.7
-
-# If using MongoDB Atlas:
-vercel env add MONGODB_URI production
-# Paste: your MongoDB Atlas connection string
-```
-
-### 3.5 Deploy Backend
-
-```bash
-vercel --prod
-```
-
-**Note your backend URL:** `https://echo-ai-backend.vercel.app`
-
----
-
-## Step 4: Update Frontend with Backend URL
-
-### 4.1 Update Frontend Environment Variable
-
-```bash
-cd /Users/user/Documents/ai-chatbot/frontend
-vercel env rm VITE_API_URL production
-vercel env add VITE_API_URL production
-# Paste: https://echo-ai-backend.vercel.app
-```
-
-### 4.2 Redeploy Frontend
-
-```bash
-vercel --prod
-```
-
----
-
-## Step 5: Update CORS in Backend
-
-The backend CORS should already be configured via environment variables, but verify:
-
-```bash
-cd /Users/user/Documents/ai-chatbot/backend
-vercel env ls
-```
-
-Ensure `CORS_ORIGIN` matches your frontend URL.
-
----
-
-## Step 6: Post-Deployment Checklist
-
-### ✅ Frontend Checks
-
-- [ ] Visit `https://echo-ai-chatbot.vercel.app`
-- [ ] Login with Firebase works
-- [ ] Check browser console for errors
-- [ ] Test chat functionality
-- [ ] Verify OG image: https://www.opengraph.xyz/
-
-### ✅ Backend Checks
-
-- [ ] Visit `https://echo-ai-backend.vercel.app/api/health`
-- [ ] Should return: `{"success": true, "message": "Server is running"}`
-
-### ✅ Security Checks
-
-- [ ] Old API keys revoked
-- [ ] `.env` files NOT in git repository
-- [ ] Firebase security rules configured
-- [ ] CORS only allows your frontend domain
-
----
-
-## Troubleshooting
-
-### Issue: "CORS Error"
-
-**Fix:** Update backend `CORS_ORIGIN` to match frontend URL exactly
-
-### Issue: "Environment variables not found"
-
-**Fix:** Redeploy after setting env vars: `vercel --prod`
-
-### Issue: "API connection failed"
-
-**Fix:** Check `VITE_API_URL` in frontend matches backend URL
-
-### Issue: "Firebase not connecting"
-
-**Fix:** Verify all Firebase env vars are set correctly
-
----
-
-## Alternative: Vercel Dashboard Method
-
-If you prefer using the UI:
-
-1. Go to https://vercel.com/dashboard
-2. Click "Add New" → "Project"
-3. Import your GitHub repository
-4. Configure:
-   - **Framework Preset:** Vite
-   - **Root Directory:** `frontend/` (or leave empty if deploying root)
-5. Add all environment variables in the dashboard
-6. Deploy!
-
----
-
-## Cost Optimization
-
-Vercel Free Tier includes:
-
-- ✅ 100GB bandwidth/month
-- ✅ Unlimited deployments
-- ✅ Serverless Functions (1000 hours/month)
-
-For production with higher traffic, consider Vercel Pro ($20/month).
-
----
-
-## Quick Deploy Script
-
-Create this file to automate deployment:
-
-```bash
-#!/bin/bash
-# deploy.sh
-
-echo "🚀 Deploying Echo AI Chatbot..."
-
-# Deploy backend
-cd backend
-echo "📦 Deploying backend..."
-vercel --prod --yes
-
-# Get backend URL
-BACKEND_URL=$(vercel ls --prod | grep backend | awk '{print $2}')
-
-# Deploy frontend
-cd ../frontend
-echo "📦 Deploying frontend..."
-vercel --prod --yes
-
-echo "✅ Deployment complete!"
-echo "Frontend: https://echo-ai-chatbot.vercel.app"
-echo "Backend: $BACKEND_URL"
-```
-
-Make executable: `chmod +x deploy.sh`
-
----
-
-**Need help?** Check Vercel docs: https://vercel.com/docs
+Run `npm ci` and `npm test` in `backend` and `frontend`, then `npm run build` in `frontend`. For an interactive test, start the API with `npm start` in `backend` and start Vite with `npm run dev` in `frontend`. Set `VITE_API_URL=http://localhost:5001` and supply the corresponding Firebase web and Admin configuration through local environment files. [Backend setup](backend/README.md)

@@ -1,6 +1,6 @@
 # AI Chatbot Backend API
 
-A robust Node.js and Express backend for the AI Chatbot application with MongoDB and OpenAI integration.
+Echo serves its Firebase-authenticated chat and sharing API through `server.js`. The frontend stores chat history in Firestore. The authentication and conversation examples later in this file describe the legacy MongoDB and JWT routers. See the [deployment guide](../VERCEL_DEPLOYMENT.md) for the running service and smoke tests.
 
 ## Tech Stack
 
@@ -9,7 +9,7 @@ A robust Node.js and Express backend for the AI Chatbot application with MongoDB
 - **MongoDB** - Database
 - **Mongoose** - ODM for MongoDB
 - **JWT** - Authentication
-- **OpenAI API** - AI responses
+- **Groq** - GPT-OSS 120B through the OpenAI-compatible API
 - **CORS** - Cross-origin resource sharing
 - **Dotenv** - Environment variables
 
@@ -18,18 +18,18 @@ A robust Node.js and Express backend for the AI Chatbot application with MongoDB
 - ✅ **Auto-signup**: Automatically creates user accounts on first login
 - ✅ **JWT Authentication**: Secure token-based authentication
 - ✅ **Conversation Management**: Store and retrieve chat history
-- ✅ **OpenAI Integration**: Real-time AI responses
+- ✅ **Groq Integration**: AI responses using GPT-OSS 120B
 - ✅ **Error Handling**: Comprehensive error handling with try/catch
 - ✅ **Security**: Protected routes with JWT middleware
 - ✅ **MongoDB Integration**: Efficient data storage with Mongoose
 
 ## Installation
 
-1. **Install Dependencies**
+1. **Install dependencies with Node.js 20 or later.**
 
 ```bash
 cd backend
-npm install
+npm ci
 ```
 
 2. **Configure Environment Variables**
@@ -39,41 +39,22 @@ Create a `.env` file in the backend directory:
 ```env
 # Server Configuration
 NODE_ENV=development
-PORT=5000
+PORT=5001
+FRONTEND_URL=http://localhost:5173
 
-# MongoDB Configuration
-MONGODB_URI=mongodb://localhost:27017/ai-chatbot
+# Firebase Admin service account for the same Firebase project as the frontend
+FIREBASE_PROJECT_ID=your-firebase-project
+FIREBASE_CLIENT_EMAIL=your-service-account-email
+FIREBASE_PRIVATE_KEY="your-service-account-private-key"
 
-# JWT Configuration
-JWT_SECRET=your_super_secret_jwt_key_here_change_this_in_production
-JWT_EXPIRE=30d
-
-# CORS Configuration
-CORS_ORIGIN=http://localhost:5173
-
-# OpenAI Configuration
-OPENAI_API_KEY=your_openai_api_key_here
-OPENAI_MODEL=gpt-3.5-turbo
-OPENAI_MAX_TOKENS=1000
-OPENAI_TEMPERATURE=0.7
+GROQ_API_KEY=your-server-side-groq-key
+GROQ_MODEL=openai/gpt-oss-120b
+GROQ_MAX_TOKENS=2000
 ```
 
-3. **Start MongoDB**
+Use `FIREBASE_SERVICE_ACCOUNT_PATH` as an alternative to the three Firebase Admin variables. Keep the key file outside the repository. For compatibility, `OPENAI_API_KEY` can supply an existing Groq key with a `gsk_` prefix. Use `GROQ_MODEL` to set the model.
 
-Make sure MongoDB is running on your system:
-
-```bash
-# macOS (with Homebrew)
-brew services start mongodb-community
-
-# Linux
-sudo systemctl start mongod
-
-# Windows
-net start MongoDB
-```
-
-4. **Run the Server**
+3. **Run the server.**
 
 Development mode (with auto-restart):
 
@@ -305,7 +286,7 @@ All endpoints return consistent error responses:
 Test the API health:
 
 ```bash
-curl http://localhost:5000/api/health
+curl http://localhost:5001/api/health
 ```
 
 ## Production Deployment

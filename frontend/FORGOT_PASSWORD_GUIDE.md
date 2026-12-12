@@ -21,7 +21,7 @@ Located at: `/frontend/src/components/ResetPasswordModal.jsx`
 - ✅ Email input with icon
 - ✅ Firebase `sendPasswordResetEmail` integration
 - ✅ Success/error messages with icons
-- ✅ Auto-close after successful send (3 seconds)
+- ✅ Confirmation stays visible until the user selects Done
 - ✅ User-friendly error messages
 - ✅ Smooth animations (fade + scale)
 
@@ -36,11 +36,11 @@ User enters email
   ↓
 Clicks "Send Reset Link"
   ↓
-Firebase sends password reset email
+Firebase handles the reset request
   ↓
-Success message appears: "Check your inbox"
+Confirmation explains that an eligible account will receive a reset link
   ↓
-Modal auto-closes after 3 seconds
+User selects Done
   ↓
 User checks email and clicks reset link
   ↓
@@ -58,7 +58,7 @@ User returns to login with new password
 ```
 ┌──────────────────────────────────────┐
 │ 📧 Reset Password          ✕         │
-│    We'll send you a reset link       │
+│    Enter your email to request a link │
 ├──────────────────────────────────────┤
 │                                      │
 │ Email Address                        │
@@ -76,42 +76,22 @@ User returns to login with new password
 ┌──────────────────────────────────────┐
 │ 📧 Reset Password          ✕         │
 ├──────────────────────────────────────┤
-│ ✓ Password reset email sent!        │
-│   Check your inbox.                  │
+│ ✓ If an Echo account uses this email, │
+│   you'll receive a reset link.        │
 │                                      │
-│ [Cancel]  [Send Reset Link]         │
+│ [Done]                               │
 └──────────────────────────────────────┘
 ```
 
 ### Firebase Integration
 
-```javascript
-import { sendPasswordResetEmail } from "firebase/auth";
-import { auth } from "../firebaseConfig";
-
-const handleResetPassword = async (e) => {
-  e.preventDefault();
-
-  try {
-    await sendPasswordResetEmail(auth, email);
-    // Success - show message
-    setStatus("success");
-    setMessage("Password reset email sent! Check your inbox.");
-  } catch (err) {
-    // Error - show user-friendly message
-    if (err.code === "auth/user-not-found") {
-      setMessage("No account found with this email.");
-    }
-    // ... more error handling
-  }
-};
-```
+The modal calls Firebase `sendPasswordResetEmail`. It uses the same on-screen confirmation for an accepted request and Firebase's legacy `auth/user-not-found` response. [Firebase email enumeration protection](https://docs.cloud.google.com/identity-platform/docs/admin/email-enumeration-protection)
 
 ### Error Handling
 
 | Firebase Error Code      | User-Friendly Message               |
 | ------------------------ | ----------------------------------- |
-| `auth/user-not-found`    | No account found with this email.   |
+| `auth/user-not-found`    | If an Echo account uses this email, you’ll receive a reset link. |
 | `auth/invalid-email`     | Invalid email address.              |
 | `auth/too-many-requests` | Too many requests. Try again later. |
 | Other                    | Failed to send reset email.         |
@@ -177,7 +157,7 @@ const [showPassword, setShowPassword] = useState(false);
 1. **Default State:** Password hidden (••••••••), Eye icon shown
 2. **Click Eye:** Password becomes visible (text), EyeOff icon shown
 3. **Click Again:** Password hidden again
-4. **Tab Navigation:** Eye button excluded from tab order (`tabIndex={-1}`)
+4. **Tab Navigation:** The Show password or Hide password button is keyboard accessible.
 
 ---
 
@@ -215,10 +195,12 @@ Located above the "Sign In" button, only visible when **not** signing up:
 At the bottom of the Login component:
 
 ```jsx
-<ResetPasswordModal
-  isOpen={showResetModal}
-  onClose={() => setShowResetModal(false)}
-/>
+{showResetModal && (
+  <ResetPasswordModal
+    initialEmail={email}
+    onClose={() => setShowResetModal(false)}
+  />
+)}
 ```
 
 ---
@@ -282,7 +264,7 @@ transition-colors                /* Smooth transition */
 
 - ✅ Success message appears
 - ✅ Green checkmark icon
-- ✅ Modal closes after 3 seconds
+- ✅ Confirmation remains visible until you select **Done**
 - ✅ Email received with reset link
 
 ### Test 2: Forgot Password - User Not Found
@@ -295,9 +277,7 @@ transition-colors                /* Smooth transition */
 
 **Expected:**
 
-- ❌ Error message: "No account found with this email."
-- ❌ Red alert icon
-- ❌ Modal stays open
+- The same confirmation and **Done** action appear as for a registered address.
 
 ### Test 3: Forgot Password - Invalid Email
 
@@ -333,39 +313,12 @@ transition-colors                /* Smooth transition */
 
 - Click X button → Modal closes
 - Click backdrop → Modal closes
-- Press Escape → (Could add this feature)
-- Successful send → Auto-closes after 3s
+- Press Escape while the modal has focus → Modal closes
+- Successful request → Select **Done** to close the confirmation
 
 ---
 
 ## 💡 Customization Options
-
-### Change Auto-Close Delay
-
-In `ResetPasswordModal.jsx`:
-
-```javascript
-setTimeout(() => {
-  onClose();
-  setStatus(null);
-  setMessage("");
-}, 3000); // Change 3000 to desired milliseconds
-```
-
-### Add Keyboard Support (ESC key)
-
-```javascript
-useEffect(() => {
-  const handleEscape = (e) => {
-    if (e.key === "Escape" && isOpen && !loading) {
-      onClose();
-    }
-  };
-
-  window.addEventListener("keydown", handleEscape);
-  return () => window.removeEventListener("keydown", handleEscape);
-}, [isOpen, loading, onClose]);
-```
 
 ### Change Button Colors
 
@@ -380,17 +333,6 @@ className = "text-purple-400 hover:text-purple-300"; // Purple theme
 
 ```jsx
 className = "bg-gradient-to-r from-blue-600 to-blue-700";
-```
-
-### Disable Auto-Close
-
-Remove the setTimeout block:
-
-```javascript
-// Comment out or remove
-// setTimeout(() => {
-//   onClose();
-// }, 3000);
 ```
 
 ---
@@ -548,7 +490,7 @@ Firebase automatically handles reset URLs, but you can customize:
 - ✅ Firebase `sendPasswordResetEmail`
 - ✅ User-friendly error messages
 - ✅ Success confirmation
-- ✅ Auto-close on success
+- ✅ Done button on the confirmation
 - ✅ Dark theme styling
 
 ### Password Visibility
@@ -558,7 +500,7 @@ Firebase automatically handles reset URLs, but you can customize:
 - ✅ Icon changes (Eye/EyeOff)
 - ✅ Positioned inside input
 - ✅ Hover effects
-- ✅ Excluded from tab order
+- ✅ Keyboard-accessible toggle with a descriptive label
 
 ---
 

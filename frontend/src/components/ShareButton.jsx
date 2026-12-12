@@ -1,9 +1,7 @@
 import React, { useState } from "react";
 import { Share2, Check, Copy, X, Loader2 } from "lucide-react";
-import axios from "axios";
 import { auth } from "../firebaseConfig";
-
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5001";
+import { echoApi } from "../utils/echoApi";
 
 /**
  * ShareButton Component
@@ -37,23 +35,21 @@ export default function ShareButton({
         return;
       }
 
-      const idToken = await user.getIdToken();
+      const [idToken] = await Promise.all([user.getIdToken(), echoApi.warm()]);
 
       // Call the share API
-      const response = await axios.post(
-        `${API_URL}/api/share`,
-        {
+      const response = await echoApi.request({
+        method: "POST",
+        url: "/api/share",
+        data: {
           question,
           answer,
           conversationId,
         },
-        {
-          headers: {
-            Authorization: `Bearer ${idToken}`,
-            "Content-Type": "application/json",
-          },
+        headers: {
+          Authorization: `Bearer ${idToken}`,
         }
-      );
+      });
 
       if (response.data.success) {
         setShareUrl(response.data.data.shareUrl);
@@ -62,7 +58,6 @@ export default function ShareButton({
         setError(response.data.message || "Failed to create share link");
       }
     } catch (err) {
-      console.error("Share error:", err);
       setError(err.response?.data?.message || "Failed to create share link");
     } finally {
       setIsSharing(false);

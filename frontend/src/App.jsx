@@ -8,17 +8,26 @@ import ChatHistory from "./components/ChatHistory";
 import SharedConversationPage from "./components/SharedConversationPage";
 import ErrorBoundary from "./components/ErrorBoundary";
 import AnimationDemo from "./components/AnimationDemo";
+import { echoApi, logClientTiming } from "./utils/echoApi";
 
 // Main chat application component
 function ChatApp() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
   const [activeChatId, setActiveChatId] = useState(null);
+  const [chatView, setChatView] = useState(0);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
   useEffect(() => {
+    const startedAt = performance.now();
+    let restoring = true;
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      if (restoring) {
+        logClientTiming("firebase_session", startedAt, { outcome: currentUser ? "signed_in" : "signed_out" });
+        restoring = false;
+      }
       setUser(currentUser);
+      if (!currentUser) setActiveChatId(null);
       setLoading(false);
     });
 
@@ -27,12 +36,14 @@ function ChatApp() {
 
   const handleNewChat = () => {
     setActiveChatId(null);
-    // Trigger a reset signal that Chat component will pick up
-    // This ensures messages are cleared and input is focused
+    setChatView((view) => view + 1);
   };
 
   const handleChatSelect = (chatId) => {
-    setActiveChatId(chatId);
+    if (chatId !== activeChatId) {
+      setActiveChatId(chatId);
+      setChatView((view) => view + 1);
+    }
     // Close sidebar on mobile after selecting a chat
     if (window.innerWidth < 768) {
       setIsSidebarOpen(false);
@@ -81,10 +92,10 @@ function ChatApp() {
           {/* Main Chat Area */}
           <div className="flex-1 flex flex-col overflow-hidden">
             <Chat
+              key={`${user.uid}:${chatView}`}
               user={user}
               activeChatId={activeChatId}
               setActiveChatId={setActiveChatId}
-              onNewChat={handleNewChat}
               isSidebarOpen={isSidebarOpen}
               toggleSidebar={toggleSidebar}
             />
@@ -101,6 +112,10 @@ function ChatApp() {
 
 // Root App component with Router
 export default function App() {
+  useEffect(() => {
+    echoApi.warm().catch(() => {});
+  }, []);
+
   return (
     <ErrorBoundary>
       <Router>

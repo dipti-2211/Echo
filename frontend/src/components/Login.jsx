@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   signInWithPopup,
   GoogleAuthProvider,
@@ -19,175 +19,95 @@ import {
   EyeOff,
 } from "lucide-react";
 import ResetPasswordModal from "./ResetPasswordModal";
+import { emailAuthFeedback, googleAuthFeedback, guestAuthFeedback, phoneAuthFeedback } from "../utils/authFeedback.js";
 
 export default function Login() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [isSignUp, setIsSignUp] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [pendingAction, setPendingAction] = useState(null);
+  const [feedback, setFeedback] = useState(null);
   const [showPassword, setShowPassword] = useState(false);
   const [showResetModal, setShowResetModal] = useState(false);
+  const authRequest = useRef(false);
+  const emailInput = useRef(null);
+  const passwordInput = useRef(null);
+  const resetPasswordButton = useRef(null);
+  const phoneVerifier = useRef(null);
+  const loading = Boolean(pendingAction);
 
-  // Phone auth states
-  const [authMode, setAuthMode] = useState("default"); // "default" | "phone" | "otp"
+  const [authMode, setAuthMode] = useState("default");
   const [phoneNumber, setPhoneNumber] = useState("");
   const [otp, setOtp] = useState("");
   const [confirmationResult, setConfirmationResult] = useState(null);
 
-  // Initialize ReCAPTCHA verifier
-  useEffect(() => {
-    if (!window.recaptchaVerifier) {
-      window.recaptchaVerifier = new RecaptchaVerifier(
-        auth,
-        "recaptcha-container",
-        {
-          size: "invisible",
-          callback: () => {
-            // reCAPTCHA solved
-          },
-          "expired-callback": () => {
-            setError("ReCAPTCHA expired. Please try again.");
-          },
-        }
-      );
-    }
-
-    return () => {
-      if (window.recaptchaVerifier) {
-        window.recaptchaVerifier.clear();
-        window.recaptchaVerifier = null;
-      }
-    };
+  useEffect(() => () => {
+    phoneVerifier.current?.clear();
+    phoneVerifier.current = null;
   }, []);
 
-  const handleGoogleSignIn = async () => {
-    setLoading(true);
-    setError("");
+  async function runAuth(action, request, explainError) {
+    if (authRequest.current) return;
+    authRequest.current = true;
+    setPendingAction(action);
+    setFeedback(null);
     try {
-      const provider = new GoogleAuthProvider();
-      await signInWithPopup(auth, provider);
-    } catch (err) {
-      setError(err.message);
-      console.error("Google sign-in error:", err);
+      await request();
+    } catch (error) {
+      console.info({ event: "firebase_auth_error", action, code: error?.code || "unknown" });
+      setFeedback(explainError(error));
     } finally {
-      setLoading(false);
+      authRequest.current = false;
+      setPendingAction(null);
     }
+  }
+
+  const handleGoogleSignIn = () => runAuth(
+    "google", () => signInWithPopup(auth, new GoogleAuthProvider()), googleAuthFeedback,
+  );
+
+  const handleEmailAuth = (event) => {
+    event.preventDefault();
+    const request = isSignUp ? createUserWithEmailAndPassword : signInWithEmailAndPassword;
+    return runAuth(isSignUp ? "email_sign_up" : "email_sign_in", () => request(auth, email.trim(), password),
+      (error) => emailAuthFeedback(error, isSignUp));
   };
 
-  const handleEmailAuth = async (e) => {
-    e.preventDefault();
-    setLoading(true);
-    setError("");
+  const handleGuestSignIn = () => runAuth("guest", () => signInAnonymously(auth), guestAuthFeedback);
 
-    try {
-      if (isSignUp) {
-        await createUserWithEmailAndPassword(auth, email, password);
-      } else {
-        await signInWithEmailAndPassword(auth, email, password);
-      }
-    } catch (err) {
-      console.error("Email auth error:", err);
-
-      // Provide user-friendly error messages
-      if (err.code === "auth/operation-not-allowed") {
-        setError(
-          "Email/Password authentication is not enabled. Please enable it in Firebase Console: Authentication > Sign-in method > Email/Password"
-        );
-      } else if (err.code === "auth/weak-password") {
-        setError("Password is too weak. Please use at least 6 characters.");
-      } else if (err.code === "auth/email-already-in-use") {
-        setError("This email is already registered. Please sign in instead.");
-      } else if (err.code === "auth/invalid-email") {
-        setError("Invalid email address.");
-      } else if (err.code === "auth/user-not-found") {
-        setError("No account found with this email. Please sign up first.");
-      } else if (
-        err.code === "auth/wrong-password" ||
-        err.code === "auth/invalid-credential"
-      ) {
-        setError("Wrong password. Please try again.");
-      } else {
-        setError(err.message);
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleGuestSignIn = async () => {
-    setLoading(true);
-    setError("");
-    try {
-      await signInAnonymously(auth);
-    } catch (err) {
-      setError(err.message);
-      console.error("Guest sign-in error:", err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handlePhoneAuth = async (e) => {
-    e.preventDefault();
-    setLoading(true);
-    setError("");
-
-    try {
-      const appVerifier = window.recaptchaVerifier;
-      const confirmation = await signInWithPhoneNumber(
-        auth,
-        phoneNumber,
-        appVerifier
-      );
-      setConfirmationResult(confirmation);
+  const handlePhoneAuth = (event) => {
+    event.preventDefault();
+    return runAuth("phone", async () => {
+      phoneVerifier.current ??= new RecaptchaVerifier(auth, "recaptcha-container", { size: "invisible" });
+      setConfirmationResult(await signInWithPhoneNumber(auth, phoneNumber.trim(), phoneVerifier.current));
+      setOtp("");
       setAuthMode("otp");
-      setError("");
-    } catch (err) {
-      console.error("Phone auth error:", err);
-      if (err.code === "auth/invalid-phone-number") {
-        setError("Invalid phone number format. Use +1 234 567 8900");
-      } else if (err.code === "auth/too-many-requests") {
-        setError("Too many requests. Please try again later.");
-      } else if (err.code === "auth/operation-not-allowed") {
-        setError(
-          "Phone authentication is not enabled. Please enable it in Firebase Console."
-        );
-      } else {
-        setError(err.message);
-      }
-    } finally {
-      setLoading(false);
-    }
+    }, (error) => {
+      phoneVerifier.current?.clear();
+      phoneVerifier.current = null;
+      return phoneAuthFeedback(error);
+    });
   };
 
-  const handleOtpVerify = async (e) => {
-    e.preventDefault();
-    setLoading(true);
-    setError("");
+  const handleOtpVerify = (event) => {
+    event.preventDefault();
+    if (confirmationResult) return runAuth("otp", () => confirmationResult.confirm(otp), phoneAuthFeedback);
+  };
 
-    try {
-      await confirmationResult.confirm(otp);
-      // User is now signed in
-    } catch (err) {
-      console.error("OTP verification error:", err);
-      if (err.code === "auth/invalid-verification-code") {
-        setError("Invalid OTP code. Please check and try again.");
-      } else if (err.code === "auth/code-expired") {
-        setError("OTP code expired. Please request a new code.");
-      } else {
-        setError(err.message);
-      }
-    } finally {
-      setLoading(false);
-    }
+  const switchEmailMode = (signUp) => {
+    if (authRequest.current) return;
+    setIsSignUp(signUp);
+    setPassword("");
+    setShowPassword(false);
+    setFeedback(null);
+    (email.trim() ? passwordInput : emailInput).current?.focus();
   };
 
   const resetToDefault = () => {
     setAuthMode("default");
     setPhoneNumber("");
     setOtp("");
-    setError("");
+    setFeedback(null);
     setConfirmationResult(null);
   };
 
@@ -210,10 +130,20 @@ export default function Login() {
             </p>
           </div>
 
-          {/* Error Message */}
-          {error && (
-            <div className="mb-4 p-3 rounded-lg bg-red-500/10 border border-red-500/50 text-red-400 text-sm">
-              {error}
+          {feedback && (
+            <div className={`mb-4 p-3 rounded-lg border text-sm ${feedback.tone === "hint"
+              ? "bg-teal-500/10 border-teal-500/50 text-teal-300"
+              : "bg-red-500/10 border-red-500/50 text-red-400"}`}>
+              <p role={feedback.tone === "hint" ? "status" : "alert"}>{feedback.message}</p>
+              {feedback.action && (
+                <button
+                  type="button"
+                  onClick={() => switchEmailMode(feedback.action === "sign-up")}
+                  className="mt-2 font-medium underline underline-offset-2 hover:text-white"
+                >
+                  {feedback.action === "sign-up" ? "Create an account" : "Go to sign in"}
+                </button>
+              )}
             </div>
           )}
 
@@ -222,6 +152,7 @@ export default function Login() {
             <>
               {/* Google Sign-In */}
               <button
+                type="button"
                 onClick={handleGoogleSignIn}
                 disabled={loading}
                 className="w-full flex items-center justify-center gap-2 sm:gap-3 px-4 sm:px-6 py-2.5 sm:py-3 bg-primaryWhite text-richBlack rounded-xl text-sm sm:text-base font-medium hover:bg-opacity-90 transition-all disabled:opacity-50 disabled:cursor-not-allowed mb-4"
@@ -244,7 +175,7 @@ export default function Login() {
                     d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
                   />
                 </svg>
-                {loading ? "Signing in..." : "Continue with Google"}
+                {pendingAction === "google" ? "Signing in..." : "Continue with Google"}
               </button>
 
               {/* Phone Sign-In - Requires Blaze Plan */}
@@ -274,15 +205,22 @@ export default function Login() {
                 className="space-y-3 sm:space-y-4"
               >
                 <div>
-                  <label className="block text-xs sm:text-sm text-mutedGrey mb-1.5 sm:mb-2">
+                  <label htmlFor="echo-auth-email" className="block text-xs sm:text-sm text-mutedGrey mb-1.5 sm:mb-2">
                     Email
                   </label>
                   <div className="relative">
                     <Mail className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 sm:w-5 sm:h-5 text-mutedGrey" />
                     <input
+                      id="echo-auth-email"
+                      ref={emailInput}
+                      name="email"
                       type="email"
+                      autoComplete={isSignUp ? "email" : "username"}
                       value={email}
-                      onChange={(e) => setEmail(e.target.value)}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        setFeedback(null);
+                      }}
                       placeholder="your@email.com"
                       required
                       disabled={loading}
@@ -292,15 +230,23 @@ export default function Login() {
                 </div>
 
                 <div>
-                  <label className="block text-xs sm:text-sm text-mutedGrey mb-1.5 sm:mb-2">
+                  <label htmlFor="echo-auth-password" className="block text-xs sm:text-sm text-mutedGrey mb-1.5 sm:mb-2">
                     Password
                   </label>
                   <div className="relative">
                     <input
+                      id="echo-auth-password"
+                      ref={passwordInput}
+                      name="password"
                       type={showPassword ? "text" : "password"}
+                      autoComplete={isSignUp ? "new-password" : "current-password"}
                       value={password}
-                      onChange={(e) => setPassword(e.target.value)}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        setFeedback(null);
+                      }}
                       placeholder="••••••••"
+                      minLength={isSignUp ? 6 : undefined}
                       required
                       disabled={loading}
                       className="w-full px-4 pr-10 sm:pr-11 py-2.5 sm:py-3 text-sm sm:text-base bg-darkZinc border border-subtleGrey rounded-xl text-primaryWhite placeholder-mutedGrey focus:outline-none focus:ring-2 focus:ring-primaryWhite/20 transition-all disabled:opacity-50"
@@ -308,8 +254,9 @@ export default function Login() {
                     <button
                       type="button"
                       onClick={() => setShowPassword(!showPassword)}
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                      disabled={loading}
                       className="absolute right-3 top-1/2 -translate-y-1/2 text-mutedGrey hover:text-primaryWhite transition-colors"
-                      tabIndex={-1}
                     >
                       {showPassword ? (
                         <EyeOff className="w-4 h-4 sm:w-5 sm:h-5" />
@@ -325,7 +272,9 @@ export default function Login() {
                   <div className="text-right">
                     <button
                       type="button"
+                      ref={resetPasswordButton}
                       onClick={() => setShowResetModal(true)}
+                      disabled={loading}
                       className="text-sm text-teal-400 hover:text-teal-300 transition-colors"
                     >
                       Forgot Password?
@@ -338,8 +287,8 @@ export default function Login() {
                   disabled={loading}
                   className="w-full px-4 sm:px-6 py-2.5 sm:py-3 text-sm sm:text-base bg-darkZinc border border-subtleGrey rounded-xl text-primaryWhite font-medium hover:bg-subtleGrey transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  {loading
-                    ? "Processing..."
+                  {pendingAction === "email_sign_up" || pendingAction === "email_sign_in"
+                    ? (isSignUp ? "Creating account..." : "Signing in...")
                     : isSignUp
                     ? "Create Account"
                     : "Sign In"}
@@ -348,7 +297,9 @@ export default function Login() {
 
               {/* Toggle Sign Up/Sign In */}
               <button
-                onClick={() => setIsSignUp(!isSignUp)}
+                type="button"
+                onClick={() => switchEmailMode(!isSignUp)}
+                disabled={loading}
                 className="w-full mt-3 sm:mt-4 text-center text-xs sm:text-sm text-mutedGrey hover:text-primaryWhite transition-colors"
               >
                 {isSignUp
@@ -368,12 +319,13 @@ export default function Login() {
 
               {/* Guest Mode Button */}
               <button
+                type="button"
                 onClick={handleGuestSignIn}
                 disabled={loading}
                 className="w-full flex items-center justify-center gap-2 px-3 sm:px-4 py-2 sm:py-2.5 text-xs sm:text-sm bg-transparent border border-white/20 text-white/70 rounded-xl font-medium hover:bg-white/10 hover:text-white hover:border-white/30 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <UserX className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                Continue as Guest
+                {pendingAction === "guest" ? "Starting guest session..." : "Continue as Guest"}
               </button>
             </>
           )}
@@ -383,6 +335,7 @@ export default function Login() {
             <>
               <button
                 onClick={resetToDefault}
+                disabled={loading}
                 className="flex items-center gap-2 text-sm text-mutedGrey hover:text-primaryWhite transition-colors mb-6"
               >
                 <ArrowLeft className="w-4 h-4" />
@@ -437,6 +390,7 @@ export default function Login() {
             <>
               <button
                 onClick={resetToDefault}
+                disabled={loading}
                 className="flex items-center gap-2 text-sm text-mutedGrey hover:text-primaryWhite transition-colors mb-6"
               >
                 <ArrowLeft className="w-4 h-4" />
@@ -482,7 +436,11 @@ export default function Login() {
 
                 <button
                   type="button"
-                  onClick={() => setAuthMode("phone")}
+                  onClick={() => {
+                    setFeedback(null);
+                    setAuthMode("phone");
+                  }}
+                  disabled={loading}
                   className="w-full text-center text-sm text-teal-400 hover:text-teal-300 transition-colors"
                 >
                   Didn't receive code? Resend
@@ -502,10 +460,15 @@ export default function Login() {
       </div>
 
       {/* Reset Password Modal */}
-      <ResetPasswordModal
-        isOpen={showResetModal}
-        onClose={() => setShowResetModal(false)}
-      />
+      {showResetModal && (
+        <ResetPasswordModal
+          initialEmail={email}
+          onClose={() => {
+            setShowResetModal(false);
+            resetPasswordButton.current?.focus();
+          }}
+        />
+      )}
     </div>
   );
 }

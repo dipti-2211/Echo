@@ -1,7 +1,7 @@
 import admin from 'firebase-admin';
-import dotenv from 'dotenv';
-
-dotenv.config();
+import 'dotenv/config';
+import { readFileSync } from 'node:fs';
+import { logTiming } from './utils/timing.js';
 
 // Initialize Firebase Admin SDK
 // For production: Use service account JSON file
@@ -15,9 +15,9 @@ try {
     // Save as serviceAccountKey.json in backend folder and add to .gitignore
 
     if (process.env.FIREBASE_SERVICE_ACCOUNT_PATH) {
-        const serviceAccount = await import(process.env.FIREBASE_SERVICE_ACCOUNT_PATH);
+        const serviceAccount = JSON.parse(readFileSync(process.env.FIREBASE_SERVICE_ACCOUNT_PATH, 'utf8'));
         firebaseAdmin = admin.initializeApp({
-            credential: admin.credential.cert(serviceAccount.default)
+            credential: admin.credential.cert(serviceAccount)
         });
     } else {
         // Option 2: Using environment variables (alternative)
@@ -33,13 +33,11 @@ try {
                 credential: admin.credential.cert(serviceAccount)
             });
         } else {
-            console.warn('⚠️  Firebase Admin not configured. Token verification will fail.');
-            console.warn('   Set FIREBASE_SERVICE_ACCOUNT_PATH or provide credentials in .env');
+            logTiming('firebase.not_configured');
         }
     }
 } catch (error) {
-    console.error('Error initializing Firebase Admin:', error.message);
-    console.warn('⚠️  Firebase Admin not initialized. Server will continue without auth verification.');
+    console.error(JSON.stringify({ event: 'firebase.init_failed', code: error.code }));
 }
 
 export default firebaseAdmin;

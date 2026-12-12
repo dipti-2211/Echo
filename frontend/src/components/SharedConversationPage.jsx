@@ -9,10 +9,8 @@ import {
   Check,
   ExternalLink,
 } from "lucide-react";
-import axios from "axios";
 import CodeBlock from "./CodeBlock";
-
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5001";
+import { echoApi } from "../utils/echoApi";
 
 /**
  * Parse message content and render code blocks
@@ -82,12 +80,20 @@ export default function SharedConversationPage() {
 
   // Fetch shared conversation data
   useEffect(() => {
+    const controller = new AbortController();
     const fetchSharedConversation = async () => {
       try {
         setLoading(true);
         setError(null);
 
-        const response = await axios.get(`${API_URL}/api/share/${shareId}`);
+        await echoApi.warm();
+        if (controller.signal.aborted) return;
+        const response = await echoApi.request({
+          method: "GET",
+          url: `/api/share/${encodeURIComponent(shareId)}`,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
 
         if (response.data.success) {
           setData(response.data.data);
@@ -102,7 +108,7 @@ export default function SharedConversationPage() {
           );
         }
       } catch (err) {
-        console.error("Fetch error:", err);
+        if (controller.signal.aborted) return;
         if (err.response?.status === 404) {
           setError(
             "This shared conversation was not found or has been deleted."
@@ -115,7 +121,7 @@ export default function SharedConversationPage() {
           );
         }
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
 
@@ -125,6 +131,7 @@ export default function SharedConversationPage() {
 
     // Reset title on unmount
     return () => {
+      controller.abort();
       document.title = "Echo - AI Chat";
     };
   }, [shareId]);

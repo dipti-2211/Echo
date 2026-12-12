@@ -1,29 +1,43 @@
 import express from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
+import 'dotenv/config';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
+import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import { verifyToken } from './middleware/verifyToken.js';
-import OpenAI from 'openai';
+import { auth as firebaseAuth } from './firebaseAdmin.js';
 import shareRoutes from './routes/shareRoutes.js';
-
-// Load environment variables
-dotenv.config();
+import { GroqError } from './services/groq.js';
+import { completeChat, groqConfigured } from './services/groqClient.js';
+import { logTiming, recordTiming } from './utils/timing.js';
 
 const app = express();
 const PORT = process.env.PORT || 5001;
 
-// Initialize Groq client
-let groqClient = null;
-if (process.env.OPENAI_API_KEY) {
-    groqClient = new OpenAI({
-        apiKey: process.env.OPENAI_API_KEY,
-        baseURL: process.env.OPENAI_API_KEY.startsWith('gsk_') ? 'https://api.groq.com/openai/v1' : undefined
-    });
-    console.log('✅ Groq AI initialized');
-} else {
-    console.log('⚠️  No Groq API key found, using mock responses');
-}
+const observedPaths = new Set(['/ping', '/api/chat', '/api/health', '/api/generate-title']);
+app.use((req, res, next) => {
+    const incomingId = req.get('X-Request-Id');
+    req.id = /^[a-zA-Z0-9-]{8,80}$/.test(incomingId || '') ? incomingId : randomUUID();
+    res.set('X-Request-Id', req.id);
+
+    if (observedPaths.has(req.path)) {
+        const startedAt = performance.now();
+        res.once('close', () => {
+            logTiming('http.request', {
+                request_id: req.id,
+                method: req.method,
+                path: req.path,
+                status: res.writableFinished ? res.statusCode : undefined,
+                outcome: res.writableFinished ? 'finished' : 'disconnected',
+                duration_ms: Math.round(performance.now() - startedAt),
+                process_age_ms: Math.round(process.uptime() * 1000),
+            });
+        });
+    }
+    next();
+});
 
 // Security: Helmet for security headers
 app.use(helmet());
@@ -32,18 +46,17 @@ app.use(helmet());
 const limiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
     max: 100, // limit each IP to 100 requests per 15 minutes
-    message: 'Too many requests from this IP, please try again later.',
+    message: { success: false, code: 'RATE_LIMITED', message: 'Too many requests. Wait a moment and retry.' },
     standardHeaders: true,
     legacyHeaders: false,
 });
-
-// Apply rate limiting to all API routes
-app.use('/api/', limiter);
 
 // Middleware
 const allowedOrigins = [
     'http://localhost:5173',
     'http://localhost:5174',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:5174',
     'https://echo-ai-chat-bot.vercel.app',
     process.env.FRONTEND_URL // For production
 ].filter(Boolean);
@@ -52,22 +65,16 @@ app.use(cors({
     origin: function (origin, callback) {
         // Allow requests with no origin (like mobile apps or curl)
         if (!origin) return callback(null, true);
-        if (allowedOrigins.indexOf(origin) === -1) {
-            return callback(new Error('CORS policy violation'), false);
+        if (!allowedOrigins.includes(origin)) {
+            return callback(Object.assign(new Error('Origin is not allowed'), { code: 'ORIGIN_NOT_ALLOWED' }));
         }
         return callback(null, true);
     },
-    credentials: true
+    credentials: true,
+    exposedHeaders: ['X-Request-Id', 'Server-Timing', 'Retry-After'],
 }));
-app.use(express.json());
-
-// Request logging
-if (process.env.NODE_ENV === 'development') {
-    app.use((req, res, next) => {
-        console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
-        next();
-    });
-}
+app.use('/api/', limiter);
+app.use(express.json({ limit: '1mb' }));
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
@@ -79,13 +86,15 @@ app.get('/api/health', (req, res) => {
 });
 
 app.get('/ping', (req, res) => {
-    res.status(200).json({ success: true, message: "Pong! Server is awake." });
+    res.set('Cache-Control', 'no-store');
+    res.append('Server-Timing', `process_age;dur=${Math.round(process.uptime() * 1000)}`);
+    res.json({ success: true, service: 'echo', message: 'Pong! Server is awake.' });
 });
 
 // Mock AI Service - Simulates AI response with intelligent logic
-const mockAIService = async (message) => {
+const mockAIService = async (message, signal) => {
     // Simulate processing delay
-    await new Promise(resolve => setTimeout(resolve, 800 + Math.random() * 1200));
+    await delay(800 + Math.random() * 1200, undefined, { signal });
 
     const lowerMsg = message.toLowerCase().trim();
     let response;
@@ -148,14 +157,7 @@ const mockAIService = async (message) => {
     };
 };
 
-// Real Groq AI Service
-const groqAIService = async (message, conversationHistory = [], temperature = 0.7) => {
-    try {
-        // Build messages array with history
-        const messages = [
-            {
-                role: 'system',
-                content: `You are Echo, an intelligent coding assistant. Explain like Google Gemini - clean, conversational text without unnecessary code blocks.
+const DEFAULT_SYSTEM_INSTRUCTION = `You are Echo, an intelligent coding assistant. Explain like Google Gemini - clean, conversational text without unnecessary code blocks.
 
 ### FORMATTING RULES (Gemini Style):
 
@@ -185,147 +187,132 @@ Be conversational and clear. Focus on helping the user understand.
 CONTEXT AWARENESS:
 - Check previous messages in the conversation history.
 - Reference earlier discussions when relevant.
-- Maintain continuity throughout the conversation.`
-            },
-            ...conversationHistory,
-            {
-                role: 'user',
-                content: message
-            }
-        ];
+- Maintain continuity throughout the conversation.`;
 
-        console.log('🤖 Sending to Groq AI with', conversationHistory.length, 'previous messages');
+const completedTurns = new Map();
+const activeTurns = new Set();
+const TURN_CACHE_TTL_MS = 5 * 60 * 1000;
+const TURN_CACHE_LIMIT = 256;
 
-        const completion = await groqClient.chat.completions.create({
-            model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
-            messages: messages,
-            max_tokens: parseInt(process.env.GROQ_MAX_TOKENS) || 2000,
-            temperature: temperature // Use persona-specific temperature
-        });
-
-        return {
-            message: completion.choices[0].message.content,
-            metadata: {
-                processed_at: new Date().toLocaleString(),
-                message_length: message.length,
-                response_type: 'groq_ai',
-                model: completion.model,
-                tokens_used: completion.usage?.total_tokens
-            }
-        };
-    } catch (error) {
-        console.error('Groq API error:', error);
-        throw error;
+function recentHistory(history) {
+    let first = history.length;
+    let bytes = 0;
+    while (first > 0) {
+        bytes += Buffer.byteLength(history[first - 1].content, 'utf8');
+        if (bytes > 100000) break;
+        first--;
     }
-};
+    if (first > 0 && history[first]?.role === 'assistant') first++;
+    return history.slice(first).map(({ role, content }) => ({ role, content }));
+}
 
-// Generate Chat Title Service
-const generateChatTitle = async (userMessage) => {
-    try {
-        if (groqClient) {
-            const completion = await groqClient.chat.completions.create({
-                model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
-                messages: [
-                    {
-                        role: 'system',
-                        content: 'Summarize this prompt in 3-5 words for a chat title. Do not use quotes. Be concise and descriptive.'
-                    },
-                    {
-                        role: 'user',
-                        content: userMessage
-                    }
-                ],
-                max_tokens: 20,
-                temperature: 0.7
-            });
+function replyWithError(res, status, code, message) {
+    return res.status(status).json({ success: false, code, message });
+}
 
-            return completion.choices[0].message.content.trim();
-        } else {
-            // Mock title generation
-            const words = userMessage.split(' ').slice(0, 4).join(' ');
-            return words.length > 30 ? words.substring(0, 30) + '...' : words;
-        }
-    } catch (error) {
-        console.error('Title generation error:', error);
-        return 'New Conversation';
-    }
-};
-
-// Protected Chat Route - Requires valid Firebase token
 app.post('/api/chat', verifyToken, async (req, res) => {
+    const { message, conversationHistory = [], systemInstruction, temperature = 0.7, turnId } = req.body || {};
+    if (typeof message !== 'string' || !message.trim() || message.length > 10000) {
+        return replyWithError(res, 400, 'INVALID_MESSAGE', 'Enter a message of up to 10,000 characters.');
+    }
+    if (!Array.isArray(conversationHistory) || conversationHistory.some((entry) =>
+        !entry || !['user', 'assistant'].includes(entry.role) || typeof entry.content !== 'string') ||
+        (systemInstruction != null && (typeof systemInstruction !== 'string' || systemInstruction.length > 4000)) ||
+        !Number.isFinite(temperature) || temperature < 0 || temperature > 2 ||
+        (turnId != null && (typeof turnId !== 'string' || !/^[\w-]{8,80}$/.test(turnId)))) {
+        return replyWithError(res, 400, 'INVALID_CHAT_REQUEST', 'Echo could not read this conversation. Reload it and retry.');
+    }
+
+    const prompt = message.trim();
+    const messages = [
+        { role: 'system', content: systemInstruction?.trim() || DEFAULT_SYSTEM_INSTRUCTION },
+        ...recentHistory(conversationHistory),
+        { role: 'user', content: prompt },
+    ];
+    const key = turnId && `${req.user.uid}:${turnId}`;
+    const fingerprint = key && createHash('sha256').update(JSON.stringify([messages, temperature])).digest('hex');
+    const respond = (answer) => res.json({
+        success: true,
+        response: answer.message,
+        user: { uid: req.user.uid, email: req.user.email },
+        metadata: answer.metadata,
+    });
+
+    if (key) {
+        const completed = completedTurns.get(key);
+        if (completed?.expiresAt > Date.now()) {
+            if (completed.fingerprint !== fingerprint) {
+                return replyWithError(res, 409, 'TURN_CONFLICT', 'This message changed. Send it as a new message.');
+            }
+            logTiming('chat.reply_reused', { request_id: req.id });
+            return respond(completed.answer);
+        }
+        if (completed) completedTurns.delete(key);
+        if (activeTurns.has(key)) {
+            return replyWithError(res, 409, 'TURN_IN_PROGRESS', 'Echo is still working on this message. Wait a moment and retry.');
+        }
+        activeTurns.add(key);
+    }
+
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    res.once('close', abort);
+    const useGroq = groqConfigured || process.env.NODE_ENV === 'production';
+    const startedAt = performance.now();
     try {
-        const { message, conversationHistory, temperature } = req.body;
-
-        // Validate message
-        if (!message || typeof message !== 'string' || !message.trim()) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid message format'
+        let answer;
+        if (useGroq) {
+            const completion = await completeChat({
+                messages,
+                temperature,
+                signal: controller.signal,
+                onAttempt: (timing) => logTiming('groq.attempt', { request_id: req.id, ...timing }),
             });
-        }
-
-        console.log(`Processing message from user ${req.user.email}: "${message.substring(0, 50)}..."`);
-        console.log('📜 Received conversation history:', conversationHistory ? conversationHistory.length : 0, 'messages');
-        console.log('🌡️  Temperature:', temperature || 0.7);
-
-        // Use real AI if available, otherwise fallback to mock
-        let aiResponse;
-        if (groqClient) {
-            aiResponse = await groqAIService(message.trim(), conversationHistory || [], temperature || 0.7);
+            answer = {
+                message: completion.content,
+                metadata: {
+                    processed_at: new Date().toISOString(),
+                    message_length: prompt.length,
+                    response_type: 'groq_ai',
+                    model: completion.model,
+                    tokens_used: completion.tokens,
+                },
+            };
+            recordTiming(req, res, 'groq', startedAt, { outcome: 'ok', model: completion.model });
         } else {
-            aiResponse = await mockAIService(message.trim());
+            answer = await mockAIService(prompt, controller.signal);
         }
 
-        res.json({
-            success: true,
-            response: aiResponse.message,
-            user: {
-                uid: req.user.uid,
-                email: req.user.email
-            },
-            metadata: aiResponse.metadata
-        });
-
+        if (key) {
+            if (completedTurns.size >= TURN_CACHE_LIMIT) completedTurns.delete(completedTurns.keys().next().value);
+            completedTurns.set(key, { fingerprint, answer, expiresAt: Date.now() + TURN_CACHE_TTL_MS });
+        }
+        if (!res.destroyed) respond(answer);
     } catch (error) {
-        console.error('Chat error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Error processing your message',
-            error: process.env.NODE_ENV === 'development' ? error.message : undefined
-        });
+        const outcome = controller.signal.aborted ? 'client_disconnected' : error.code || 'CHAT_FAILED';
+        if (useGroq) recordTiming(req, res, 'groq', startedAt, { outcome });
+        if (res.destroyed) return;
+        if (error instanceof GroqError) {
+            if (error.retryAfter != null) res.set('Retry-After', String(error.retryAfter));
+            return replyWithError(res, error.status, error.code, error.message);
+        }
+        return replyWithError(res, 500, 'CHAT_FAILED', 'Echo could not finish this reply. Please retry your message.');
+    } finally {
+        res.off('close', abort);
+        if (key) activeTurns.delete(key);
     }
 });
 
-// Generate Chat Title endpoint - Requires valid Firebase token
-app.post('/api/generate-title', verifyToken, async (req, res) => {
-    try {
-        const { message } = req.body;
-
-        // Validate message
-        if (!message || typeof message !== 'string' || !message.trim()) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid message format'
-            });
-        }
-
-        console.log(`Generating title for: "${message.substring(0, 50)}..."`);
-
-        const title = await generateChatTitle(message.trim());
-
-        res.json({
-            success: true,
-            title: title
-        });
-
-    } catch (error) {
-        console.error('Title generation error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Error generating title',
-            error: process.env.NODE_ENV === 'development' ? error.message : undefined
-        });
+// Backward compatibility for clients that call the title endpoint.
+app.post('/api/generate-title', verifyToken, (req, res) => {
+    const { message } = req.body || {};
+    if (typeof message !== 'string' || !message.trim()) {
+        return replyWithError(res, 400, 'INVALID_MESSAGE', 'Enter a message to generate a title.');
     }
+    const text = message.trim().replace(/\s+/g, ' ');
+    const characters = [...text];
+    const title = characters.length > 50 ? `${characters.slice(0, 47).join('')}...` : text;
+    res.json({ success: true, title });
 });
 
 // Test route (unprotected) - for testing server connectivity
@@ -350,20 +337,29 @@ app.use((req, res) => {
 
 // Error handler
 app.use((err, req, res, next) => {
-    console.error('Server error:', err);
-    res.status(500).json({
-        success: false,
-        message: 'Internal server error',
-        error: process.env.NODE_ENV === 'development' ? err.message : undefined
-    });
+    if (res.headersSent) return next(err);
+    if (err.code === 'ORIGIN_NOT_ALLOWED') {
+        return replyWithError(res, 403, 'ORIGIN_NOT_ALLOWED', 'This site is not authorized to use the Echo API.');
+    }
+    if (err.type === 'entity.too.large') {
+        return replyWithError(res, 413, 'CHAT_PAYLOAD_TOO_LARGE', 'This conversation is too large to send. Try a shorter message or start a new chat.');
+    }
+    if (err.type === 'entity.parse.failed') {
+        return replyWithError(res, 400, 'INVALID_JSON', 'Echo could not read this request.');
+    }
+    logTiming('http.error', { request_id: req.id, code: err.code || err.type });
+    return replyWithError(res, 500, 'SERVER_ERROR', 'Echo encountered a server error. Please try again.');
 });
 
-// Start server
-app.listen(PORT, () => {
-    console.log(`🚀 Server running on http://localhost:${PORT}`);
-    console.log(`📡 API available at http://localhost:${PORT}/api`);
-    console.log(`🔒 Protected routes require Firebase auth token`);
-    console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
+const startupMs = Math.round(process.uptime() * 1000);
+logTiming('server.startup', {
+    duration_ms: startupMs,
+    firebase_configured: Boolean(firebaseAuth),
+    groq_configured: groqConfigured,
 });
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+    app.listen(PORT, () => logTiming('server.listening', { port: Number(PORT) }));
+}
 
 export default app;
